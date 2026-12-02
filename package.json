@@ -1,6 +1,6 @@
 {
   "name": "siyuan-notes-for-dsh",
-  "version": "0.4.0",
+  "version": "0.7.1",
   "private": true,
   "license": "Apache-2.0",
   "repository": {
@@ -8,7 +8,7 @@
     "url": "git+https://github.com/jizi-dragon/siyuan-notes-for-dsh.git"
   },
   "type": "module",
-  "description": "Write into the whole SiYuan (思源笔记) notebook from DeepSeek Harness. Warns when SiYuan is not running and suggests a notebook to bind when none is chosen; the settings page only picks the target notebook.",
+  "description": "Write into the whole SiYuan (思源笔记) notebook from DeepSeek Harness, and reference a note by typing @ in the composer — @ opens the notebook tree, a click cites whatever row you hit (a whole notebook or one document), Tab (or the trailing arrow) descends a level, and every row shows the notebook and folder. Warns when SiYuan is not running and suggests a notebook to bind when none is chosen; the settings page only picks the target notebook.",
   "main": "index.js",
   "scripts": {
     "test": "node test/routes.test.mjs && node test/client.test.mjs"

@@ -42,7 +42,11 @@ const EDITABLE = ['notebook', 'baseUrl', 'tokenFile', 'defaultDocId', 'timeoutMs
 const ROUTES = {
   state: '/api/siyuan-notes/state',
   settings: '/api/siyuan-notes/settings',
+  notes: '/api/siyuan-notes/notes',
 }
+
+/** How many `@` candidates one menu fetch may return. */
+const NOTE_CANDIDATE_LIMIT = 20
 
 // ---------------------------------------------------------------------------
 // Configuration layers
@@ -268,6 +272,190 @@ async function fetchDocCounts(cfg) {
     counts.set(String(row?.box ?? ''), Number(row?.n ?? 0))
   }
   return counts
+}
+
+// --- `@` mention candidates -------------------------------------------------
+
+/** Quote one LIKE pattern: `%`, `_` and `\` are matched literally via ESCAPE. */
+function sqlLikeValue(text) {
+  const escaped = String(text).replace(/[\\%_]/g, (ch) => `\\${ch}`).replace(/'/g, "''")
+  return `'%${escaped}%' ESCAPE '\\'`
+}
+
+/** Quote one LIKE prefix (`text%`), so `a/b` matches only paths under `a/b`. */
+function sqlLikePrefix(text) {
+  const escaped = String(text).replace(/[\\%_]/g, (ch) => `\\${ch}`).replace(/'/g, "''")
+  return `'${escaped}%' ESCAPE '\\'`
+}
+
+/**
+ * Documents the composer may reference with `@`: title matches for `query`, or
+ * the most recently edited documents when nothing has been typed yet.
+ *
+ * Title and path both match, so typing a folder name lists what lives under it.
+ * A body search here would make the menu disagree with `siyuan_search` about
+ * ranking. The owning notebook name is decoration, so a failure to read it must
+ * not empty the menu.
+ *
+ * @param cfg - effective configuration.
+ * @param query - text typed after `@`.
+ * @param limit - row cap (1–50, default 20).
+ * @returns candidate rows, newest first.
+ */
+async function listNoteCandidates(cfg, query, limit) {
+  const text = String(query ?? '').trim().slice(0, 80)
+  const parsed = Math.round(Number(limit))
+  const max = Math.min(50, Math.max(1, Number.isFinite(parsed) && parsed > 0 ? parsed : NOTE_CANDIDATE_LIMIT))
+  const like = sqlLikeValue(text)
+  const where = text === '' ? "type = 'd'" : `type = 'd' AND (content LIKE ${like} OR hpath LIKE ${like})`
+  const rows = await callKernel(cfg, '/api/query/sql', {
+    stmt: `SELECT id, content, box, updated, hpath FROM blocks WHERE ${where} ORDER BY updated DESC LIMIT ${max}`,
+  })
+  let names = new Map()
+  try {
+    names = new Map((await listNotebooks(cfg)).map((book) => [book.id, book.name]))
+  } catch {
+    // Notebook names are cosmetic: the reference only needs the document id.
+  }
+  const notes = []
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const id = String(row?.id ?? '').trim()
+    if (id === '') continue
+    notes.push({
+      id,
+      title: String(row?.content ?? '').trim() || id,
+      notebook: names.get(String(row?.box ?? '')) ?? '',
+      updated: formatDocDate(row?.updated),
+      path: String(row?.hpath ?? ''),
+    })
+  }
+  return notes
+}
+
+/**
+ * Split one browse path (`/<notebook>/<folder>/…`, as carried by a drilled `@`
+ * token) into settled steps plus the live filter. The trailing segment is a
+ * path step only when the text ends with `/`; otherwise it is being typed.
+ *
+ * @param raw - path text typed after `@` (leading `/`).
+ * @returns notebook name (empty at the root), settled folder segments, the live
+ *   filter, and the normalized path of the listing.
+ */
+function parseBrowsePath(raw) {
+  const text = String(raw ?? '').slice(0, 300)
+  const parts = text.split('/').filter((part) => part.trim() !== '')
+  const trailing = text.endsWith('/')
+  const settled = trailing ? parts : parts.slice(0, -1)
+  return {
+    notebook: settled[0] ?? '',
+    segments: settled.slice(1),
+    filter: (trailing ? '' : parts[parts.length - 1] ?? '').trim(),
+    path: `/${settled.join('/')}`,
+  }
+}
+
+/**
+ * One folder level of the `@` menu: the notebooks at the root, then the
+ * sub-documents and documents of one notebook folder.
+ *
+ * SiYuan keeps documents and folders in one tree (a document may have child
+ * documents), so a level lists folders that hold descendants first, then the
+ * documents that live directly here. Folders are drill-only: the reference a
+ * menu row inserts is always a document id.
+ *
+ * @param cfg - effective configuration.
+ * @param rawPath - browse path, e.g. `/工作/工作知识总结/客户使用材料`.
+ * @param query - filter text for the current level (overrides the path tail).
+ * @param limit - row cap per kind (1–50, default 20).
+ * @returns `{ folders, notes }`, folders by size then name, notes newest first.
+ */
+async function listNoteChildren(cfg, rawPath, query, limit) {
+  const page = parseBrowsePath(rawPath)
+  const asked = String(query ?? '').trim().slice(0, 80)
+  const filter = (asked !== '' ? asked : page.filter).toLowerCase()
+  const parsed = Math.round(Number(limit))
+  const max = Math.min(50, Math.max(1, Number.isFinite(parsed) && parsed > 0 ? parsed : NOTE_CANDIDATE_LIMIT))
+
+  const books = await listNotebooks(cfg)
+  if (page.notebook === '') {
+    // `subFileCount` reads 0 until the workspace index catches up, and the
+    // count both orders this level and labels each row, so ask the database
+    // the same way the notebook tool does.
+    const counts = await fetchDocCounts(cfg).catch(() => new Map())
+    const folders = books
+      .map((book) => ({ ...book, docCount: counts.get(book.id) ?? book.docCount }))
+      .filter((book) => filter === '' || book.name.toLowerCase().includes(filter))
+      .sort((a, b) => b.docCount - a.docCount || a.name.localeCompare(b.name))
+      .slice(0, max)
+      // The id rides along so a notebook row can be inserted as a reference of
+      // its own; the menu still drills into the same row on Tab.
+      .map((book) => ({ id: book.id, name: book.name, path: `/${book.name}`, count: book.docCount }))
+    return { folders, notes: [] }
+  }
+
+  const book = books.find((entry) => entry.name === page.notebook)
+  if (book === undefined) return { folders: [], notes: [] }
+
+  // `base` is the browse path the menu descends from (notebook included, so
+  // folders keep their full trail); `prefix` is the notebook-relative hpath
+  // every document listed here starts with.
+  const relative = page.segments.length === 0 ? '' : `/${page.segments.join('/')}`
+  const base = `/${page.notebook}${relative}`
+  const prefix = `${relative}/`
+  const box = String(book.id).replace(/'/g, "''")
+  const rows = await callKernel(cfg, '/api/query/sql', {
+    stmt: `SELECT id, content, updated, hpath FROM blocks WHERE type = 'd' AND box = '${box}' AND hpath LIKE ${sqlLikePrefix(prefix)} ORDER BY updated DESC LIMIT 2000`,
+  })
+
+  const folders = new Map()
+  const notes = []
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const hpath = String(row?.hpath ?? '')
+    if (!hpath.startsWith(prefix)) continue
+    const rest = hpath.slice(prefix.length)
+    if (rest === '') continue
+    const cut = rest.indexOf('/')
+    if (cut !== -1) {
+      const name = rest.slice(0, cut)
+      const current = folders.get(name) ?? { name, count: 0 }
+      current.count += 1
+      folders.set(name, current)
+      continue
+    }
+    const id = String(row?.id ?? '').trim()
+    if (id === '') continue
+    notes.push({
+      id,
+      title: String(row?.content ?? '').trim() || rest,
+      notebook: book.name,
+      updated: formatDocDate(row?.updated),
+      path: hpath,
+    })
+  }
+
+  // A SiYuan document with sub-documents is both a reference target and a
+  // folder. Merge the pair into one row — carrying the child count — so the
+  // menu never lists one title twice: Enter references it, Tab drills into it.
+  for (const note of notes) {
+    const children = folders.get(note.title)
+    if (children === undefined) continue
+    note.children = children.count
+    folders.delete(note.title)
+  }
+
+  const folderRows = [...folders.values()]
+    .filter((folder) => filter === '' || folder.name.toLowerCase().includes(filter))
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+    .slice(0, max)
+    .map((folder) => ({
+      name: folder.name,
+      path: `${base}/${folder.name}`,
+      count: folder.count,
+    }))
+  const noteRows = notes
+    .filter((note) => filter === '' || note.title.toLowerCase().includes(filter))
+    .slice(0, max)
+  return { folders: folderRows, notes: noteRows }
 }
 
 // Where SiYuan's desktop app lives, so the "please start SiYuan" message can
@@ -879,6 +1067,34 @@ function makeRoutes(rawConfig) {
   return [
     {
       kind: 'exact',
+      path: ROUTES.notes,
+      handler: async (req, res) => {
+        if (!isLoopbackRequest(req)) return writeJson(res, 403, { ok: false, error: 'forbidden: loopback-only' })
+        if (req.method !== 'GET') return writeJson(res, 405, { ok: false, error: `method not allowed: ${req.method}` })
+        let url
+        try {
+          url = new URL(req.url ?? '/', 'http://127.0.0.1')
+        } catch {
+          return writeJson(res, 400, { ok: false, error: 'invalid url' })
+        }
+        try {
+          const cfg = typeof rawConfig === 'function' ? rawConfig() : resolveConfig(rawConfig).cfg
+          const limit = url.searchParams.get('limit') ?? ''
+          const query = url.searchParams.get('q') ?? ''
+          const browse = url.searchParams.get('path')
+          if (browse !== null) {
+            const listing = await listNoteChildren(cfg, browse, query, limit)
+            return writeJson(res, 200, { ok: true, folders: listing.folders, notes: listing.notes })
+          }
+          const notes = await listNoteCandidates(cfg, query, limit)
+          writeJson(res, 200, { ok: true, notes })
+        } catch (error) {
+          writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+      },
+    },
+    {
+      kind: 'exact',
       path: ROUTES.state,
       handler: async (req, res) => {
         if (!isLoopbackRequest(req)) return writeJson(res, 403, { ok: false, error: 'forbidden: loopback-only' })
@@ -952,6 +1168,9 @@ export const __internal = {
   makeRoutes,
   settingsPath,
   rankNotebooks,
+  listNoteCandidates,
+  listNoteChildren,
+  parseBrowsePath,
   discoverSiYuanApp,
   startSiYuanHint,
 }

@@ -21,6 +21,10 @@ window.__ModuleLoader__.load({
 
     const DICT_ZH = {
       nav: '思源笔记',
+      mentionSection: '思源笔记',
+      mentionNotebook: '思源笔记本',
+      mentionRoot: '全部笔记',
+      mentionHint: '输入 @ 就是思源的笔记本层级：点击就是引用（笔记本引整本、文档引一篇），Tab 或行尾箭头进入下一层；直接输入文字则按标题检索。',
       title: '思源笔记',
       subtitle: '选择 agent 写入的目标笔记本。选定之后，整本笔记本都可写入：任意子路径新建文档，任意文档追加，任意块改写。',
       notebookLabel: '写入目标笔记本',
@@ -59,6 +63,10 @@ window.__ModuleLoader__.load({
     }
     const DICT_EN = {
       nav: 'SiYuan Notes',
+      mentionSection: 'SiYuan Notes',
+      mentionNotebook: 'SiYuan notebook',
+      mentionRoot: 'All notes',
+      mentionHint: 'Typing @ opens the notebook tree: a click inserts the reference (a whole notebook or one document), Tab (or the trailing arrow) descends a level, and plain text searches titles.',
       title: 'SiYuan Notes',
       subtitle: 'Pick the notebook the agent writes into. Once set, the whole notebook is writable: create documents at any sub-path, append to any document, rewrite any block.',
       notebookLabel: 'Target notebook',
@@ -327,6 +335,7 @@ window.__ModuleLoader__.load({
         { style: styles.head },
         h('div', { style: styles.title }, t('title')),
         h('div', { style: styles.subtitle }, t('subtitle')),
+        h('div', { style: styles.hint }, t('mentionHint')),
       )
 
       if (!state) {
@@ -494,6 +503,276 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // ---------------------------------------------------------------------
+    // `@` note references in the composer
+    //
+    // The kernel token never reaches the browser: the host plugin owns a
+    // loopback-only route that turns `query` into candidate rows, and this
+    // source only shapes them for the trigger menu. The reference chip carries
+    // the document id (plus its title, so clipboard text survives a reload
+    // without another round-trip), and `codec.serialize` turns that into the
+    // pointer the model receives — the document body stays in SiYuan until
+    // `siyuan_doc_read` asks for it.
+    // ---------------------------------------------------------------------
+
+    const NOTES_URL = '/api/siyuan-notes/notes'
+    const MENTION_SOURCE = 'siyuan-notes'
+    const REF_PREFIX = 'siyuan:'
+    const NOTEBOOK_PREFIX = 'notebook:'
+
+    function noteRef(note) {
+      return `${REF_PREFIX}${note.id}#${encodeURIComponent(note.title || '')}`
+    }
+
+    /** A notebook is referenceable too, so clicking one cites it instead of drilling. */
+    function notebookRef(note) {
+      return `${REF_PREFIX}${NOTEBOOK_PREFIX}${note.id}#${encodeURIComponent(note.title || '')}`
+    }
+
+    function parseNoteRef(ref) {
+      const text = String(ref || '')
+      if (!text.startsWith(REF_PREFIX)) return null
+      let rest = text.slice(REF_PREFIX.length)
+      let kind = 'note'
+      if (rest.startsWith(NOTEBOOK_PREFIX)) {
+        kind = 'notebook'
+        rest = rest.slice(NOTEBOOK_PREFIX.length)
+      }
+      const cut = rest.indexOf('#')
+      const id = cut === -1 ? rest : rest.slice(0, cut)
+      if (id === '') return null
+      let title = ''
+      if (cut !== -1) {
+        try {
+          title = decodeURIComponent(rest.slice(cut + 1))
+        } catch {
+          title = rest.slice(cut + 1)
+        }
+      }
+      return { kind, id, title }
+    }
+
+    /** Folder path of one document (`/a/b/c` → `a/b`), '' at the notebook root. */
+    function folderOf(path) {
+      const parts = String(path || '').split('/').filter((part) => part !== '')
+      return parts.slice(0, -1).join('/')
+    }
+
+    async function readJson(url, signal) {
+      const response = await fetch(url, { headers: { accept: 'application/json' }, signal })
+      const body = await response.json().catch(() => null)
+      if (!response.ok || !body || body.ok !== true) {
+        throw new Error((body && (body.error || body.message)) || `HTTP ${response.status}`)
+      }
+      return body
+    }
+
+    async function fetchNotes(query, signal) {
+      const body = await readJson(`${NOTES_URL}?q=${encodeURIComponent(String(query || ''))}&limit=20`, signal)
+      return Array.isArray(body.notes) ? body.notes : []
+    }
+
+    async function fetchListing(path, filter, signal) {
+      const url = `${NOTES_URL}?path=${encodeURIComponent(path)}&q=${encodeURIComponent(String(filter || ''))}&limit=20`
+      const body = await readJson(url, signal)
+      return {
+        folders: Array.isArray(body.folders) ? body.folders : [],
+        notes: Array.isArray(body.notes) ? body.notes : [],
+      }
+    }
+
+    /**
+     * Read one browse query as settled steps plus a live filter, the same way
+     * the host route does. `@` (or `@/`) lists the tree root — the notebooks
+     * — `@工作/` lists that notebook, and `@工作/目录/客` filters the
+     * `工作/目录` level by `客`. A query with no slash at all is a title
+     * search, so this returns `null`.
+     */
+    function parseBrowse(query) {
+      const text = String(query || '').trim()
+      if (text !== '' && !text.includes('/')) return null
+      const parts = text.split('/').filter((part) => part !== '')
+      const trailing = text === '' || text.endsWith('/')
+      const settled = trailing ? parts : parts.slice(0, -1)
+      return {
+        segments: settled,
+        // A settled path keeps its trailing `/`, so the host reads every
+        // segment as a step instead of mistaking the last one for a filter.
+        path: `/${settled.join('/')}${settled.length > 0 ? '/' : ''}`,
+        filter: trailing ? '' : parts[parts.length - 1] || '',
+      }
+    }
+
+    /**
+     * The draft text that parks the menu on one folder level (`@工作/目录/`).
+     * The root spells `@`: a bare `@` opens the tree, so coming back to the
+     * root and staying there is the same gesture.
+     */
+    function levelText(path) {
+      const steps = String(path || '').split('/').filter((part) => part !== '').join('/')
+      return steps === '' ? '@' : `@${steps}/`
+    }
+
+    /** One document row: the title, with its notebook and folder as the location. */
+    function noteRow(note) {
+      const title = String(note.title || note.id)
+      const children = Number(note.children) || 0
+      const meta = [
+        note.notebook,
+        folderOf(note.path),
+        children > 0 ? t('docs', { n: children }) : '',
+      ].filter(Boolean).join(' · ') || String(note.updated || '')
+      return {
+        name: title,
+        label: title,
+        ...(meta === '' ? {} : { description: meta }),
+        icon: 'file',
+        // A document that holds sub-documents is also a folder: Enter inserts
+        // the reference, Tab (or the chevron) descends into its children.
+        ...(children > 0 ? { drill: true } : {}),
+        section: t('mentionSection'),
+        value: JSON.stringify({
+          kind: 'note',
+          id: String(note.id),
+          title,
+          notebook: String(note.notebook || ''),
+          path: String(note.path || ''),
+          children,
+        }),
+      }
+    }
+
+    /**
+     * One folder row. A notebook carries its id, so a click cites it and Tab
+     * descends; a plain folder (a path with no document of its own) can only
+     * descend, because a reference has to resolve to something.
+     */
+    function folderRow(folder) {
+      const name = String(folder.name)
+      const label = `${name}/`
+      const id = typeof folder.id === 'string' ? folder.id : ''
+      const notebook = id !== ''
+      return {
+        name: label,
+        label,
+        description: t('docs', { n: Number(folder.count) || 0 }),
+        icon: 'folder',
+        section: t('mentionSection'),
+        value: JSON.stringify({
+          kind: notebook ? 'notebook' : 'folder',
+          ...(notebook ? { id, name } : {}),
+          path: String(folder.path),
+        }),
+        drill: true,
+      }
+    }
+
+    /** `@` source: SiYuan documents, chosen by the user, referenced by id. */
+    const noteSource = {
+      trigger: '@',
+      name: MENTION_SOURCE,
+      // Notes first: a Pi-style `@` is more often "that note I wrote" than a file.
+      order: -20,
+      // The section header carries the label, so rows group under it without a
+      // separate source title row.
+      showGroupTitle: false,
+      async candidates(_session, request) {
+        const query = String(request.query || '')
+        // A bare `@` opens the tree at its root, so the first screen is the
+        // notebooks themselves. Typing a bare word searches titles and paths;
+        // typing after a settled `…/` filters that level instead. A click
+        // inserts a reference (a notebook or a document), while Tab — or the
+        // trailing arrow — descends a level.
+        const page = parseBrowse(query)
+        if (page === null) {
+          const notes = await fetchNotes(query, request.signal)
+          return notes.map(noteRow)
+        }
+        const listing = await fetchListing(page.path, page.filter, request.signal)
+        return [...listing.folders.map(folderRow), ...listing.notes.map(noteRow)]
+      },
+      header(_session, request) {
+        const page = parseBrowse(String(request.query || ''))
+        if (page === null || page.segments.length === 0) return undefined
+        const crumbs = [{ label: t('mentionRoot'), value: JSON.stringify({ kind: 'folder', path: '/' }) }]
+        let trail = ''
+        page.segments.forEach((segment, index) => {
+          trail += `/${segment}`
+          crumbs.push({
+            label: segment,
+            value: JSON.stringify({ kind: 'folder', path: trail }),
+            ...(index === page.segments.length - 1 ? { current: true } : {}),
+          })
+        })
+        return crumbs
+      },
+      onPick({ candidate, action }) {
+        let payload = null
+        try {
+          payload = JSON.parse(String(candidate.value || ''))
+        } catch {
+          payload = null
+        }
+        if (!payload) return undefined
+        if (payload.kind === 'notebook') {
+          // A notebook cited as a whole: the pointer names the notebook id, so
+          // the model can search inside it. Tab still descends.
+          if (action === 'drill') return { text: levelText(payload.path), continue: true }
+          const name = String(payload.name || '')
+          const id = String(payload.id || '')
+          if (name === '' || id === '') return undefined
+          return {
+            insert: {
+              source: MENTION_SOURCE,
+              ref: notebookRef({ id, title: name }),
+              label: name,
+              clipboardText: `@${name}`,
+            },
+          }
+        }
+        if (payload.kind === 'folder') {
+          // Folders hold no reference of their own, so both the settling pick
+          // and the drill action descend a level and keep the menu open.
+          return { text: levelText(payload.path), continue: true }
+        }
+        if (payload.kind !== 'note' || typeof payload.id !== 'string' || payload.id === '') return undefined
+        const note = { id: payload.id, title: String(payload.title || '') }
+        // A document merged with its folder keeps both actions: Tab descends
+        // into its children, while a plain pick inserts the reference.
+        if (action === 'drill') {
+          const path = String(payload.path || '')
+          const notebook = String(payload.notebook || '')
+          if (path === '' || notebook === '') return undefined
+          return { text: levelText(`${notebook}${path}`), continue: true }
+        }
+        return {
+          insert: {
+            source: MENTION_SOURCE,
+            ref: noteRef(note),
+            label: note.title || note.id,
+            clipboardText: `@${note.title || note.id}`,
+          },
+        }
+      },
+      codec: {
+        clipboardText(ref) {
+          const note = parseNoteRef(ref)
+          return note ? `@${note.title || note.id}` : String(ref)
+        },
+        // The model only needs the pointer: `siyuan_doc_read` opens the body,
+        // and inlining it here would bloat every mention of a long note.
+        serialize(ref) {
+          const note = parseNoteRef(ref)
+          if (!note) return Promise.resolve(String(ref))
+          const label = note.title || note.id
+          if (note.kind === 'notebook') {
+            return Promise.resolve(`@${t('mentionNotebook')}《${label}》(notebook: ${note.id})`)
+          }
+          return Promise.resolve(`@${t('mentionSection')}《${label}》(id: ${note.id})`)
+        },
+      },
+    }
+
     function apply(ctx) {
       ctx.slots.inject('settings.section', () =>
         ctx.slots.register(
@@ -509,8 +788,15 @@ window.__ModuleLoader__.load({
       ctx.slots.inject('plugins.bundle.config', () =>
         ctx.slots.register({ name: 'plugins.bundle.config', key: 'siyuan-notes-for-dsh' }, SettingsPanel),
       )
+      // The composer trigger service is a declared dependency, so the runtime
+      // parks this plugin until it exists and hands back only declared services
+      // (an undeclared `ctx.inputTriggers` read is rejected by the facade).
+      const inputTriggers = ctx.inputTriggers
+      if (inputTriggers && typeof inputTriggers.registerSource === 'function') {
+        ctx.effect(() => inputTriggers.registerSource(noteSource), 'siyuan-notes: @ note source')
+      }
     }
 
-    return { inject: ['slots'], apply }
+    return { inject: ['slots', 'inputTriggers'], apply }
   },
 })
